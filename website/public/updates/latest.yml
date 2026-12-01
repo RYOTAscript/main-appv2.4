@@ -1,8 +1,8 @@
-version: 4.4.3
+version: 4.4.4
 files:
-  - url: https://github.com/RYOTAscript/main-appv2.4/releases/download/v4.4.3/main-Setup-4.4.3.exe
-    sha512: sU8mKb7DfwJ6jaXYNJshi0LG56avisS4fLNqtuLvd7SItYlW3zZUbJpIwxik5PwXbyeb+O7DWbIcK05DZsPUXg==
-    size: 131507503
-path: https://github.com/RYOTAscript/main-appv2.4/releases/download/v4.4.3/main-Setup-4.4.3.exe
-sha512: sU8mKb7DfwJ6jaXYNJshi0LG56avisS4fLNqtuLvd7SItYlW3zZUbJpIwxik5PwXbyeb+O7DWbIcK05DZsPUXg==
-releaseDate: '2026-11-23T07:45:48.268Z'
+  - url: https://github.com/RYOTAscript/main-appv2.4/releases/download/v4.4.4/main-Setup-4.4.4.exe
+    sha512: zMQZaGTsbp/MUayJrVMZ0L3hEq+7k/RM/T3HfBuaPD4g8b2YX6qiWzpPLv7WYXAnB0C6qyebyJNbDLdXG7neIg==
+    size: 131509219
+path: https://github.com/RYOTAscript/main-appv2.4/releases/download/v4.4.4/main-Setup-4.4.4.exe
+sha512: zMQZaGTsbp/MUayJrVMZ0L3hEq+7k/RM/T3HfBuaPD4g8b2YX6qiWzpPLv7WYXAnB0C6qyebyJNbDLdXG7neIg==
+releaseDate: '2026-12-01T11:20:03.758Z'
