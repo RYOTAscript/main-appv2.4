@@ -803,7 +803,16 @@ AST — no LLM). Useful facts it surfaced, worth knowing before refactoring:
   (`buildChain(prefs, rate)`). Below build 19041 there is no process loopback
   at all. The panel's **Run diagnostics** (`bass:diagnose`, host `CAPTEST`)
   tries every variant without routing anything and gives the user a report to
-  copy. COM interfaces there are declared
+  copy. **Audio runs on its own thread.** The once-a-second supervision
+  (`SpotifyRoot` ~12 ms, `ActiveOutputs` 10-20 ms, route/mute reads — 30-45 ms
+  in all on the user's PC) used to share a thread with the pump and starved
+  the 20 ms speaker cushion every second: "constant cut-outs" (measured 7 dry
+  runs in 15 s vs 0 after). Now `PumpLoop` (MMCSS "Pro Audio", Highest) only
+  moves audio under `streamLock`; `ControlLoop` runs commands and `Tick`;
+  start/stop/the offline tests take the same lock; meter lines from the pump
+  use the non-blocking `EmitNow`. The cushion adapts (2x the speakers'
+  period, +10 ms per dry run up to 100 ms) and audio is trimmed only 80 ms
+  past it, and every stream restart logs its reason. COM interfaces there are declared
   with `[PreserveSig]` on EVERY method: without it the CLR assumes a hidden
   `[out, retval]` and returns 0 for failures (on x64 it even appears to work,
   which is why the prototype hid this). The filter design is the pure UMD

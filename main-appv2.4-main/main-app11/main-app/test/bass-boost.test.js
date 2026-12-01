@@ -377,7 +377,7 @@ test('Spotify\'s main process is the one whose parent is not Spotify', { skip: !
   const root = Number((/ROOT (\d+)/.exec(out) || [])[1]);
   if (!root) return;   // Spotify isn't running here
   assert.doesNotMatch(out, /PARENT Spotify\.exe/i, out);
-  assert.match(out, /ROUTE\s+ok/, 'the route API accepts it: ' + out);
+  assert.match(out, /ROUTE .*ok\s*$/m, 'the route API accepts it (default or already routed): ' + out);
   assert.doesNotMatch(out, /ROUTE fail/);
 });
 
@@ -456,4 +456,20 @@ test('the panel can produce a diagnostics report', () => {
   assert.match(panel, /data-act="diagnose"/);
   assert.match(panel, /now\.textContent = bbDiagText/, 'the report is shown as text, never HTML');
   assert.match(read('main', 'bassBoost.js'), /handle\('bass:diagnose'/);
+});
+
+test('audio is pumped on its own thread, never alongside the once-a-second supervision', () => {
+  const { BASS_HOST_SCRIPT_CONTENT: s } = require('../main/bassBoostHostScript');
+  const control = s.slice(s.indexOf('static void ControlLoop()'), s.indexOf('// ── pump thread'));
+  assert.ok(!/Pump\(\)/.test(control), 'the control loop never pumps audio');
+  assert.match(control, /Tick\(\)/);
+  const pumpStart = s.indexOf('static void PumpLoop()');
+  const pump = s.slice(pumpStart, s.indexOf('\n    }\n', pumpStart));
+  assert.ok(!/Tick\(\)|ActiveOutputs|SpotifyRoot|GetRoute|GetMute/.test(pump), 'the pump loop does nothing slow');
+  assert.match(pump, /AvSetMmThreadCharacteristicsW\("Pro Audio"/, 'registered with MMCSS');
+  assert.match(s, /static void StartStream\(uint pid, string target\) \{\s*lock \(streamLock\)/);
+  assert.match(s, /static void StopStream\(\) \{ lock \(streamLock\)/);
+  // the meter, sent from the pump thread, never waits on main
+  const meter = s.slice(s.indexOf('static void SendMeter()'), s.indexOf('static void Fft('));
+  assert.match(meter, /EmitNow\(/);
 });

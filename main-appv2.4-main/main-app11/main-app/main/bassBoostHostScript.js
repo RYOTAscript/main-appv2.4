@@ -69,7 +69,7 @@
 //
 // Bump BASS_HOST_SCRIPT_VERSION on any change to the script body: the cached
 // .ps1 is only rewritten on a version change (scriptCache.ensureVersionedScript).
-const BASS_HOST_SCRIPT_VERSION = 6;
+const BASS_HOST_SCRIPT_VERSION = 7;
 
 const CSHARP = String.raw`
 using System;
@@ -243,7 +243,7 @@ public static class Host {
     static AutoResetEvent capEvent;
     static uint curPid = 0, renFrames = 0;
     static string curTarget = null;
-    static bool streamLost = false;
+    static volatile bool streamLost = false;
 
     // ── route (the system changes we must undo) ──
     static string routeSink = null;      // the spare output Spotify is routed to
@@ -269,9 +269,21 @@ public static class Host {
         try { alive = new Mutex(false, MUTEX); } catch (Exception) { }
         StartWatchdog(scriptPath);
         Thread writer = new Thread(WriterLoop); writer.IsBackground = true; writer.Start();
-        Thread audio = new Thread(AudioLoop);
+        // Two threads, on purpose. The PUMP thread only moves audio: wait for a
+        // packet, filter it, hand it to the speakers. Everything slow (finding
+        // Spotify, listing outputs, reading routes and mutes: 30-45 ms a second
+        // on the user's PC) runs on the CONTROL thread. On one shared thread that
+        // supervision starved the 20 ms speaker cushion once a second, which was
+        // the "constant cut-outs".
+        try { System.Diagnostics.Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.AboveNormal; } catch (Exception) { }
+        try { System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.SustainedLowLatency; } catch (Exception) { }
+        Thread pump = new Thread(PumpLoop);
+        pump.SetApartmentState(ApartmentState.MTA);
+        pump.Priority = ThreadPriority.Highest;
+        pump.IsBackground = true;
+        pump.Start();
+        Thread audio = new Thread(ControlLoop);
         audio.SetApartmentState(ApartmentState.MTA);
-        audio.Priority = ThreadPriority.Highest;
         audio.Start();
         StreamReader stdin = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
         while (true) {
@@ -341,6 +353,8 @@ public static class Host {
     }
 
     static void Emit(string s) { try { outQ.TryAdd(s, 200); } catch (Exception) { } }
+    // From the pump thread: drop rather than wait if main isn't reading.
+    static void EmitNow(string s) { try { outQ.TryAdd(s); } catch (Exception) { } }
     static void Log(string s) { Emit("LOG " + s.Replace("\r", " ").Replace("\n", " ")); }
 
     static string J(string s) {
@@ -366,14 +380,13 @@ public static class Host {
         Emit(s);
     }
 
-    // ── main audio thread ──
-    static void AudioLoop() {
+    // ── control thread: commands + once-a-second supervision ──
+    static void ControlLoop() {
         try { RestoreFromFile(); } catch (Exception e) { Log("restore failed: " + e.Message); }
         try { SweepLedger(); } catch (Exception e) { Log("mute sweep failed: " + e.Message); }
         Emit("READY");
         Status("off", "");
         long nextTick = 0;
-        WaitHandle[] waits = new WaitHandle[2];
         while (!exiting) {
             string cmd;
             while (cmdQ.TryDequeue(out cmd)) { try { Handle(cmd); } catch (Exception e) { Log("command failed: " + e.Message); } }
@@ -383,16 +396,36 @@ public static class Host {
                 try { Tick(); } catch (Exception e) { Log("tick failed: " + e.Message); }
                 nextTick = now + 1000;
             }
-            if (capSvc != null && !streamLost) {
-                if (capEvent != null) { waits[0] = capEvent; waits[1] = cmdEvent; WaitHandle.WaitAny(waits, 15); }
-                else cmdEvent.WaitOne(5);       // timer-driven capture variant
-                try { Pump(); } catch (Exception e) { streamLost = true; Log("stream error: " + e.Message); }
-            } else {
-                cmdEvent.WaitOne(250);
-            }
+            // Lost streams are noticed within ~100 ms, not at the next tick.
+            if (streamLost && capSvc != null) nextTick = Math.Min(nextTick, clock.ElapsedMilliseconds + 100);
+            cmdEvent.WaitOne(100);
         }
         try { StopStream(); } catch (Exception) { }
         try { UndoRoute(); } catch (Exception) { }
+    }
+
+    // ── pump thread: audio only ──
+    [DllImport("avrt.dll", CharSet = CharSet.Unicode)] static extern IntPtr AvSetMmThreadCharacteristicsW(string task, ref uint index);
+    static readonly object streamLock = new object();
+    static readonly AutoResetEvent pumpWake = new AutoResetEvent(false);
+    static volatile string lostReason = "";
+
+    static void PumpLoop() {
+        // Registered with the Multimedia Class Scheduler as "Pro Audio", like
+        // DAWs and OBS: Windows then keeps this thread on time even while the
+        // PC is busy (a game, a browser, main itself).
+        try { uint idx = 0; AvSetMmThreadCharacteristicsW("Pro Audio", ref idx); } catch (Exception) { }
+        while (!exiting) {
+            AutoResetEvent ev; bool active;
+            lock (streamLock) { active = capSvc != null && renSvc != null && !streamLost; ev = capEvent; }
+            if (!active) { pumpWake.WaitOne(20); continue; }
+            try { if (ev != null) ev.WaitOne(20); else Thread.Sleep(3); }      // timer-driven capture: poll
+            catch (Exception) { continue; }                                     // event closed under us: stream is being replaced
+            lock (streamLock) {
+                if (capSvc == null || renSvc == null || streamLost) continue;
+                try { Pump(); } catch (Exception e) { streamLost = true; lostReason = e.Message; }
+            }
+        }
     }
 
     static void Handle(string cmd) {
@@ -485,6 +518,8 @@ public static class Host {
 
         bool restart = capSvc == null || streamLost || pid != curPid || target != curTarget;
         if (restart) {
+            string why = capSvc == null ? "" : streamLost ? "the stream stopped: " + lostReason : pid != curPid ? "Spotify restarted" : "the speakers changed";
+            if (why.Length > 0) Log("restarting audio — " + why);
             StopStream();
             try { StartStream(pid, target); }
             catch (Exception e) {
@@ -504,7 +539,12 @@ public static class Host {
             return;
         }
         Status("active", "");
+        if (underruns != reportedUnderruns) {
+            reportedUnderruns = underruns;
+            Log("speakers ran dry " + underruns + "x — cushion now " + (cushion * 1000 / RATE) + " ms");
+        }
     }
+    static int reportedUnderruns = 0;
 
     static string PickSink(List<Dev> devs, string target) {
         if (sinkPref != "-") { foreach (Dev d in devs) if (d.Id == sinkPref && d.Id != target) return d.Id; }
@@ -639,7 +679,8 @@ public static class Host {
     // Diagnostic: open every capture variant on its own against Spotify,
     // read ~0.6 s from it, report what worked. Touches no routing, no mutes
     // and no speakers, so it is safe to run any time.
-    static void CapTest() {
+    static void CapTest() { lock (streamLock) { CapTestLocked(); } }
+    static void CapTestLocked() {
         uint pid = SpotifyRoot();
         Emit("CAPTEST build " + WindowsBuild() + " spotify " + pid);
         Emit("CAPTEST mix " + MixInfo());
@@ -692,6 +733,11 @@ public static class Host {
     static void Check(int hr, string what) { if (hr < 0) throw new Exception(what + " failed (0x" + hr.ToString("X8") + ")"); }
 
     static void StartStream(uint pid, string target) {
+        lock (streamLock) { StartStreamLocked(pid, target); }
+        pumpWake.Set();
+    }
+
+    static void StartStreamLocked(uint pid, string target) {
         int build = WindowsBuild();
         if (build > 0 && build < 19041)
             throw new Exception("Bass Boost needs Windows 10 version 2004 or newer, or Windows 11 (this PC is build " + build + ")");
@@ -739,6 +785,11 @@ public static class Host {
                 Check(renClient.Initialize(0, AUTOCONVERT, 1000000, 0, fmt, IntPtr.Zero), "Starting the speakers");
             }
             Check(renClient.GetBufferSize(out renFrames), "Starting the speakers");
+            long defPeriod, minPeriod;
+            int periodFrames = renClient.GetDevicePeriod(out defPeriod, out minPeriod) >= 0 ? (int)(defPeriod * RATE / 10000000) : RATE / 100;
+            cushion = Math.Max(RATE / 50, 2 * periodFrames);
+            if (cushion > (int)renFrames / 2) cushion = (int)renFrames / 2;
+            underruns = 0; lastWriteMs = 0;
             iid = IID_Render;
             Check(renClient.GetService(ref iid, out o), "Starting the speakers");
             renSvc = (IAudioRenderClient)o;
@@ -780,7 +831,9 @@ public static class Host {
         }
     }
 
-    static void StopStream() {
+    static void StopStream() { lock (streamLock) { StopStreamLocked(); } }
+
+    static void StopStreamLocked() {
         try { if (capClient != null) capClient.Stop(); } catch (Exception) { }
         try { if (renClient != null) renClient.Stop(); } catch (Exception) { }
         Release(capSvc); Release(capClient); Release(renSvc); Release(renClient);
@@ -812,14 +865,16 @@ public static class Host {
         bDet = 0; bGain = 1; bHold = 0;
     }
 
+    static void Lost(string what, int hr) { streamLost = true; lostReason = what + " (0x" + hr.ToString("X8") + ")"; }
+
     static void Pump() {
         uint pk;
         int hr = capSvc.GetNextPacketSize(out pk);
-        if (hr < 0) { streamLost = true; return; }
+        if (hr < 0) { Lost("capture packet size", hr); return; }
         while (pk > 0) {
             IntPtr data; uint fr, fl; ulong a, b;
             hr = capSvc.GetBuffer(out data, out fr, out fl, out a, out b);
-            if (hr < 0) { streamLost = true; return; }
+            if (hr < 0) { Lost("capture buffer", hr); return; }
             int n = (int)fr;
             if (buf.Length < n * 2) buf = new float[n * 2];
             if ((fl & 2) != 0 || data == IntPtr.Zero) Array.Clear(buf, 0, n * 2);
@@ -833,24 +888,40 @@ public static class Host {
             Process(buf, n);
             Write(buf, n);
             hr = capSvc.GetNextPacketSize(out pk);
-            if (hr < 0) { streamLost = true; return; }
+            if (hr < 0) { Lost("capture packet size", hr); return; }
         }
     }
 
     // Keeps the render cushion between ~20 and 60 ms: a starved buffer gets
     // 20 ms of silence first (so the next late packet doesn't click), and a
     // burst that would push it past 60 ms is trimmed, so delay never creeps.
+    // The speaker cushion ADAPTS. It starts at twice the speakers' own period
+    // (never under 20 ms); if the speakers ever run dry mid-song it grows by
+    // 10 ms (up to 100 ms), so a slow PC trades a little delay for no
+    // dropouts. Audio is only trimmed when the backlog is 80 ms past the
+    // cushion: trimming skips audio, and doing it at 60 ms was itself heard
+    // as a cut-out.
+    static int cushion = 960, underruns = 0;
+    static long lastWriteMs = 0;
+    static float[] silenceBuf = new float[0];
+
     static void Write(float[] src, int n) {
         uint pad;
         int hr = renClient.GetCurrentPadding(out pad);
-        if (hr < 0) { streamLost = true; return; }
+        if (hr < 0) { Lost("speaker padding", hr); return; }
         int free = (int)renFrames - (int)pad;
         int offset = 0;
-        int prime = RATE / 50, cap = RATE * 3 / 50;             // 20 ms cushion, 60 ms ceiling
-        if (pad == 0 && free >= prime + n) {
-            IntPtr sp;
-            if (renSvc.GetBuffer((uint)prime, out sp) >= 0) { Marshal.Copy(silence, 0, sp, prime * 2); renSvc.ReleaseBuffer((uint)prime, 0); pad = (uint)prime; free -= prime; }
+        long now = clock.ElapsedMilliseconds;
+        if (pad == 0 && lastWriteMs > 0 && now - lastWriteMs < 250) {
+            underruns++;
+            if (cushion < RATE / 10) cushion = Math.Min(RATE / 10, cushion + RATE / 100);
         }
+        if (pad == 0 && free >= cushion + n) {
+            if (silenceBuf.Length < cushion * 2) silenceBuf = new float[cushion * 2];
+            IntPtr sp;
+            if (renSvc.GetBuffer((uint)cushion, out sp) >= 0) { Marshal.Copy(silenceBuf, 0, sp, cushion * 2); renSvc.ReleaseBuffer((uint)cushion, 0); pad = (uint)cushion; free -= cushion; }
+        }
+        int cap = cushion + RATE * 8 / 100;
         int over = (int)pad + n - cap;
         if (over > 0) { int drop = Math.Min(over, n); offset += drop; n -= drop; }
         if (n > free) n = free;
@@ -858,7 +929,8 @@ public static class Host {
         if (n <= 0) return;
         IntPtr p;
         hr = renSvc.GetBuffer((uint)n, out p);
-        if (hr < 0) { streamLost = true; return; }
+        if (hr < 0) { Lost("speaker buffer", hr); return; }
+        lastWriteMs = now;
         Marshal.Copy(src, offset * 2, p, n * 2);
         renSvc.ReleaseBuffer((uint)n, 0);
     }
@@ -962,7 +1034,7 @@ public static class Host {
         int lat = latN > 0 ? (int)Math.Round(latAcc / latN + 10) : 0;
         int bgr = (int)Math.Min(255, Math.Round(-20 * Math.Log10(Math.Max(bgMin, 1e-6)) / 24 * 255));
         sb.Append(' ').Append(gr).Append(' ').Append(pk8).Append(' ').Append(lat).Append(' ').Append(bgr);
-        Emit(sb.ToString());
+        EmitNow(sb.ToString());
     }
 
     static void Fft(double[] xr, double[] xi) {
@@ -990,7 +1062,8 @@ public static class Host {
 
     // Offline check that the chain does what renderer/bass-engine.js designed:
     // a quiet sine through the real Process(), steady-state gain in dB.
-    static void TestDsp(double hz) {
+    static void TestDsp(double hz) { lock (streamLock) { TestDspLocked(hz); } }
+    static void TestDspLocked(double hz) {
         double[][] keepSt = st; double[] keepH = hst, keepX = xst, keepXh = xhs; double keepEnv = env, keepDet = bDet, keepBG = bGain;
         ResetDsp();
         int n = RATE; float[] x = new float[n * 2];
@@ -1012,7 +1085,8 @@ public static class Host {
         return Math.Sqrt(s1 * s1 + s2 * s2 - cw * s1 * s2) * 2 / n;
     }
 
-    static void TestMix(double loHz, double loAmp, double hiHz, double hiAmp) {
+    static void TestMix(double loHz, double loAmp, double hiHz, double hiAmp) { lock (streamLock) { TestMixLocked(loHz, loAmp, hiHz, hiAmp); } }
+    static void TestMixLocked(double loHz, double loAmp, double hiHz, double hiAmp) {
         double[][] keepSt = st; double[] keepH = hst, keepX = xst, keepXh = xhs; double keepEnv = env, keepDet = bDet, keepBG = bGain;
         ResetDsp();
         int n = RATE * 2; float[] x = new float[n * 2];
